@@ -5,17 +5,25 @@ import embeddingService from '../services/embedding.service.js';
 import vectorStoreService from '../services/vectorstore.service.js';
 import qaService from '../services/qa.service.js';
 import queryClassifier from '../services/queryClassifier.service.js';
-import analyticsEngine from '../services/analyticsEngine.service.js';
+import queryEntityExtractor from '../services/queryEntityExtractor.service.js';
+import rerankerService from '../services/reranker.service.js';
+import aggregationEngine from '../services/aggregationEngine.service.js';
+import criticalEventEngine from '../services/criticalEventEngine.service.js';
+import trendAnalysisEngine from '../services/trendAnalysisEngine.service.js';
+import timelineEngine from '../services/timelineEngine.service.js';
+import summarizationEngine from '../services/summarizationEngine.service.js';
 
 const router = express.Router();
 
 router.post('/', async (req, res) => {
+  const startTime = Date.now();
+
   try {
     const {
       query,
       topK = 5,
       weights = { semantic: 0.5, structure: 0.3, parameter: 0.2 },
-      qaOptions = { modelOverride: 'Xenova/flan-t5-base', temperature: 0.1, maxTokens: 150 },
+      qaOptions = { modelOverride: 'Xenova/flan-t5-base', temperature: 0.1, maxTokens: 250 },
     } = req.body;
 
     if (!query || query.trim() === '') {
@@ -23,126 +31,135 @@ router.post('/', async (req, res) => {
     }
 
     if (vectorStoreService.documents.length === 0) {
-      return res.status(400).json({
-        error: 'No documents indexed yet. Please upload a dataset first.',
-      });
+      return res.status(400).json({ error: 'No documents indexed. Please upload a log dataset first.' });
     }
 
-    console.log(`\n[QUERY] "${query}"`);
-
-    // ── Step 1: Classify query intent ────────────────────────────────────
+    // ── 1. CLASSIFY INTENT ────────────────────────────────────────────────────
     const classification = queryClassifier.classify(query);
-    console.log(`[CLASSIFY] type=${classification.type}, confidence=${classification.confidence}`);
-
-    // ── METADATA path ─────────────────────────────────────────────────────
-    if (classification.type === 'METADATA') {
-      const summary = vectorStoreService.getSummary();
-      const stats = vectorStoreService.getStats();
-
-      let answer;
-      if (summary) {
-        const colList = summary.columns.join(', ');
-        answer = `This dataset has **${summary.totalRows} records** and **${summary.totalColumns} columns**: ${colList}.`;
-      } else {
-        answer = `The dataset has **${stats.totalDocuments} indexed records** from file(s): ${stats.filesIndexed.join(', ')}.`;
-      }
-
-      return res.json({
-        answer,
-        queryType: 'METADATA',
-        queryClassification: classification,
-        results: [],
-        datasetSummary: summary,
-      });
-    }
-
-    // ── ANALYTICS path ────────────────────────────────────────────────────
-    if (classification.type === 'ANALYTICS') {
-      const summary = vectorStoreService.getSummary();
-      const result = analyticsEngine.execute(query, vectorStoreService.documents, summary);
-      console.log(`[ANALYTICS] operation=${result.operation}`);
-
-      return res.json({
-        answer: result.answer,
-        queryType: 'ANALYTICS',
-        queryClassification: classification,
-        analyticsData: result.data,
-        analyticsOperation: result.operation,
-        results: [],
-        skippedLLM: true,
-      });
-    }
-
-    // ── SEMANTIC / HYBRID path — Full RAG pipeline ────────────────────────
-
-    // Check query result cache first
-    const cacheKey = vectorStoreService.buildQueryCacheKey(query, topK, weights);
-    const cached = vectorStoreService.getCachedQueryResult(cacheKey);
-    if (cached) {
-      console.log(`[CACHE HIT] Returning cached result for query.`);
-      return res.json({ ...cached, fromCache: true });
-    }
-
-    // Step 2: Tokenize and analyze query structure
-    const queryAnalysis = await tokenizerService.tokenizeAndAnalyze(query);
-
-    // Step 3: Extract query parameters
+    const { filters } = queryEntityExtractor.extractFilters(query);
     const queryParams = extractorService.extractParameters(query);
 
-    // Step 4: Generate hybrid query embeddings
-    const queryEmbeddings = await embeddingService.generateHybridEmbedding(
-      query,
-      queryAnalysis.signature,
-      queryParams.formattedString
-    );
+    console.log(`\n[QUERY] "${query}"`);
+    console.log(`[INTENT] ${classification.type} (${classification.confidence})`);
 
-    // Step 5: Two-stage retrieval with keyword reranking
-    const searchResults = vectorStoreService.search(queryEmbeddings, topK, weights, query);
-    console.log(`[RETRIEVAL] retrieved=${searchResults.length}, topScore=${searchResults[0]?.similarities?.final?.toFixed(3) ?? 'N/A'}`);
-
-    if (searchResults.length === 0) {
-      return res.json({
-        answer: 'No relevant records found in the dataset for your question.',
-        queryType: classification.type,
-        queryClassification: classification,
-        results: [],
-      });
-    }
-
-    // Step 6: Generate answer via QA service (with context compression + hallucination guard)
-    const qaResult = await qaService.answerQuestion(query, searchResults, qaOptions);
-
-    const response = {
-      answer: qaResult.answer,
+    const buildResponse = (extra) => ({
       queryType: classification.type,
       queryClassification: classification,
-      modelUsed: qaResult.modelUsed,
-      relevanceScore: qaResult.relevanceScore,
-      skippedLLM: qaResult.skippedLLM ?? false,
-      deduplicated: qaResult.deduplicated ?? 0,
+      appliedFilters: filters,
+      latencyMs: Date.now() - startTime,
+      ...extra,
+    });
+
+    // ── 2. ENGINE ROUTING ─────────────────────────────────────────────────────
+
+    // ▸ COUNT
+    if (classification.type === 'COUNT') {
+      const result = aggregationEngine.execute(query, vectorStoreService.documents, filters);
+      return res.json(buildResponse({
+        answer: result.answer, analyticsData: result.data,
+        analyticsOperation: result.operation, skippedLLM: true,
+      }));
+    }
+
+    // ▸ AGGREGATION / COMPARISON / STATISTICS
+    if (['AGGREGATION', 'COMPARISON', 'STATISTICS'].includes(classification.type)) {
+      const result = aggregationEngine.execute(query, vectorStoreService.documents, filters);
+      return res.json(buildResponse({
+        answer: result.answer, analyticsData: result.data,
+        analyticsOperation: result.operation, skippedLLM: true,
+      }));
+    }
+
+    // ▸ CRITICAL_EVENT_ANALYSIS
+    if (classification.type === 'CRITICAL_EVENT_ANALYSIS') {
+      const result = criticalEventEngine.execute(query, vectorStoreService.documents);
+      return res.json(buildResponse({
+        answer: result.answer, analyticsData: result.data,
+        analyticsOperation: result.operation, skippedLLM: true,
+      }));
+    }
+
+    // ▸ TREND_ANALYSIS
+    if (classification.type === 'TREND_ANALYSIS') {
+      const result = trendAnalysisEngine.execute(query, vectorStoreService.documents);
+      return res.json(buildResponse({
+        answer: result.answer, analyticsData: result.data,
+        analyticsOperation: result.operation, skippedLLM: true,
+      }));
+    }
+
+    // ▸ TIMELINE
+    if (classification.type === 'TIMELINE') {
+      const result = timelineEngine.execute(query, vectorStoreService.documents);
+      return res.json(buildResponse({
+        answer: result.answer, analyticsData: result.data,
+        analyticsOperation: result.operation, skippedLLM: true,
+      }));
+    }
+
+    // ▸ METADATA_SEARCH
+    if (classification.type === 'METADATA_SEARCH') {
+      const summary = vectorStoreService.getSummary();
+      const stats = vectorStoreService.getStats();
+      const answer = summary
+        ? `Dataset contains **${summary.totalRows} log records** across **${summary.totalColumns} fields**: ${summary.columns.join(', ')}.`
+        : `Log storage contains **${stats.totalDocuments} records**.`;
+      return res.json(buildResponse({ answer, results: [], skippedLLM: true }));
+    }
+
+    // ── 3. TWO-STAGE HYBRID RETRIEVAL PIPELINE ────────────────────────────────
+    //    (Handles: LOG_SEARCH, SUMMARY, ROOT_CAUSE, HYBRID)
+
+    const queryAnalysis = await tokenizerService.tokenizeAndAnalyze(query);
+    const queryEmbeddings = await embeddingService.generateHybridEmbedding(
+      query, queryAnalysis.signature, queryParams.formattedString, true
+    );
+
+    // Stage 1: Bi-Encoder + Metadata Pre-Filter + BM25 → Top 20
+    const stage1 = vectorStoreService.search(queryEmbeddings, 20, weights, query, filters);
+
+    if (stage1.length === 0) {
+      return res.json(buildResponse({ answer: 'Information not found in the dataset.', results: [] }));
+    }
+
+    // Stage 2: Cross-Encoder Reranking → Top K
+    const reranked = await rerankerService.rerank(query, stage1, topK);
+
+    // ▸ LOG_SEARCH (LLM bypass — return raw logs)
+    if (classification.type === 'LOG_SEARCH') {
+      const logStream = reranked.map((r, i) => {
+        const lvl = r.metadata?.log_level || '?';
+        const comp = r.metadata?.component || '';
+        return `  ${i + 1}. [${lvl}]${comp ? ` [${comp}]` : ''} ${r.rawText}`;
+      }).join('\n');
+      return res.json(buildResponse({
+        answer: `Found **${reranked.length}** matching log entries:\n\n${logStream}`,
+        results: reranked, skippedLLM: true,
+      }));
+    }
+
+    // ▸ SUMMARY
+    if (classification.type === 'SUMMARY') {
+      const result = await summarizationEngine.execute(query, reranked, qaOptions);
+      return res.json(buildResponse({
+        answer: result.answer, results: reranked, skippedLLM: false,
+      }));
+    }
+
+    // ▸ ROOT_CAUSE / HYBRID — Full LLM QA
+    const qaResult = await qaService.answerQuestion(query, reranked, qaOptions);
+    return res.json(buildResponse({
+      answer: qaResult.answer, modelUsed: qaResult.modelUsed,
+      results: reranked, skippedLLM: false,
       queryAnalysis: {
-        text: query,
-        tokens: queryAnalysis.tokens,
-        signature: queryAnalysis.signature,
-        parameters: queryParams,
-        embeddings: {
-          semantic: queryEmbeddings.semantic.slice(0, 5),
-          structure: queryEmbeddings.structure.slice(0, 5),
-          parameter: queryEmbeddings.parameter.slice(0, 5),
-        },
+        text: query, tokens: queryAnalysis.tokens,
+        signature: queryAnalysis.signature, parameters: queryParams,
       },
-      results: searchResults,
-    };
+    }));
 
-    // Cache the result
-    vectorStoreService.setCachedQueryResult(cacheKey, response);
-
-    res.json(response);
   } catch (error) {
     console.error('[QUERY ERROR]', error);
-    res.status(500).json({
-      error: error.message || 'An error occurred during question answering.',
-    });
+    res.status(500).json({ error: error.message || 'Multi-engine query processing error.' });
   }
 });
 

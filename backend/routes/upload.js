@@ -1,187 +1,112 @@
 import express from 'express';
 import multer from 'multer';
-import csvParser from 'csv-parser';
-import { Readable } from 'stream';
-import tokenizerService from '../services/tokenizer.service.js';
-import extractorService from '../services/extractor.service.js';
-import embeddingService from '../services/embedding.service.js';
+import path from 'path';
+import fs from 'fs';
+import jobQueueService from '../services/jobQueue.service.js';
+import fileProcessorService from '../services/fileProcessor.service.js';
 import vectorStoreService from '../services/vectorstore.service.js';
-import analyticsEngine from '../services/analyticsEngine.service.js';
 
 const router = express.Router();
-const upload = multer({ limits: { fileSize: 20 * 1024 * 1024 } }); // 20MB limit
 
-const batchProcess = async (items, batchSize, fn) => {
-  const results = [];
-  for (let i = 0; i < items.length; i += batchSize) {
-    const batch = items.slice(i, i + batchSize);
-    const batchResults = await Promise.all(batch.map((item, j) => fn(item, i + j)));
-    results.push(...batchResults);
-  }
-  return results;
-};
+// Configure disk storage for non-blocking stream processing
+const storageDir = path.join(process.cwd(), 'storage', 'uploads');
+if (!fs.existsSync(storageDir)) {
+  fs.mkdirSync(storageDir, { recursive: true });
+}
 
-/** Auto-detect schema type and extract rows from various formats */
-const parseFileContent = async (fileContent, filename) => {
-  const rawRecords = [];
-  let schema = { type: 'unknown', columns: [] };
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, storageDir),
+  filename: (req, file, cb) => {
+    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    cb(null, `${uniqueSuffix}-${file.originalname}`);
+  },
+});
 
-  // ── CSV ────────────────────────────────────────────────────────────────
-  if (filename.endsWith('.csv')) {
-    const stream = Readable.from(fileContent);
-    await new Promise((resolve, reject) => {
-      stream
-        .pipe(csvParser())
-        .on('data', (row) => {
-          if (Object.keys(row).length > 0) rawRecords.push(row);
-        })
-        .on('end', resolve)
-        .on('error', reject);
-    });
-    schema = { type: 'csv', columns: rawRecords.length > 0 ? Object.keys(rawRecords[0]) : [] };
-    return { rawRecords, schema };
-  }
+const upload = multer({ storage, limits: { fileSize: 100 * 1024 * 1024 } }); // 100MB limit
 
-  // ── JSON ───────────────────────────────────────────────────────────────
-  if (filename.endsWith('.json')) {
-    const parsed = JSON.parse(fileContent);
-    const items = Array.isArray(parsed) ? parsed : (parsed.data || parsed.records || parsed.rows || [parsed]);
-    items.forEach((item) => {
-      if (item && typeof item === 'object') rawRecords.push(item);
-    });
-    schema = { type: 'json', columns: rawRecords.length > 0 ? Object.keys(rawRecords[0]) : [] };
-    return { rawRecords, schema };
-  }
-
-  // ── TXT / LOG ─────────────────────────────────────────────────────────
-  if (filename.endsWith('.txt') || filename.endsWith('.log')) {
-    const lines = fileContent.split(/\r?\n/);
-    lines.forEach((line, index) => {
-      const trimmed = line.trim();
-      if (trimmed) rawRecords.push({ lineNum: index + 1, content: trimmed });
-    });
-    schema = { type: 'txt', columns: ['lineNum', 'content'] };
-    return { rawRecords, schema };
-  }
-
-  return { rawRecords, schema };
-};
-
-/** Convert a record to a semantic-quality text representation */
-const recordToText = (record, schema) => {
-  if (schema.type === 'txt') {
-    return record.content;
-  }
-  // For CSV/JSON: structured "key: val | key: val" format
-  return Object.entries(record)
-    .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
-    .map(([k, v]) => `${k}: ${v}`)
-    .join(' | ');
-};
-
+/** POST /api/upload — Immediate Async Upload Endpoint (< 200ms) */
 router.post('/', upload.single('file'), async (req, res) => {
+  const startTime = Date.now();
+
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded.' });
     }
 
+    const filepath = req.file.path;
     const filename = req.file.originalname;
-    const supported = ['.csv', '.txt', '.json', '.log'];
-    const ext = supported.find((e) => filename.toLowerCase().endsWith(e));
+    const fileSize = req.file.size;
 
-    if (!ext) {
-      return res.status(400).json({
-        error: `Unsupported file type. Supported formats: ${supported.join(', ')}`,
+    // ── 1. Check MD5 Hash Cache to skip duplicate work ──────────────────────
+    const md5Hash = await fileProcessorService.calculateMD5(filepath);
+    const cachedJob = jobQueueService.checkHashCache(md5Hash);
+
+    if (cachedJob) {
+      // Clean up newly uploaded duplicate file
+      fs.unlink(filepath, () => {});
+      const latency = Date.now() - startTime;
+
+      return res.json({
+        message: 'Dataset already indexed (MD5 Hash Cache Match).',
+        jobId: cachedJob.id,
+        status: 'Ready',
+        progress: 100,
+        filename: cachedJob.filename,
+        indexedCount: cachedJob.indexedCount,
+        latencyMs: latency,
+        fromCache: true,
       });
     }
 
-    const fileContent = req.file.buffer.toString('utf-8');
+    // ── 2. Create Job & Enqueue Background Worker ────────────────────────────
+    const job = jobQueueService.createJob(filename, filepath, fileSize);
+    jobQueueService.setHashCache(md5Hash, job.id);
 
-    let rawRecords, schema;
-    try {
-      const parsed = await parseFileContent(fileContent, filename.toLowerCase());
-      rawRecords = parsed.rawRecords;
-      schema = parsed.schema;
-    } catch (parseErr) {
-      return res.status(400).json({ error: `Failed to parse file: ${parseErr.message}` });
-    }
-
-    if (rawRecords.length === 0) {
-      return res.status(400).json({ error: 'The uploaded file is empty or has no readable records.' });
-    }
-
-    // Increase max records to 500
-    const maxDocsToIndex = 500;
-    const recordsToProcess = rawRecords.slice(0, maxDocsToIndex);
-
-    // Preview for frontend (top 10 rows)
-    const previewData = rawRecords.slice(0, 10).map((row, i) => {
-      if (schema.type === 'txt') return { Line: i + 1, Content: row.content };
-      return row;
+    // Push task to background queue
+    jobQueueService.enqueue(job.id, async (jId) => {
+      await fileProcessorService.processJob(jId);
     });
 
-    console.log(`\n[UPLOAD] file=${filename}, schema=${schema.type}, rows=${rawRecords.length}, indexing=${recordsToProcess.length}`);
+    const latency = Date.now() - startTime;
+    console.log(`[ASYNC UPLOAD SUCCESS] file=${filename}, jobId=${job.id}, latency=${latency}ms`);
 
-    // Initialize ML models in parallel
-    await Promise.all([tokenizerService.init(), embeddingService.init()]);
-
-    let indexedCount = 0;
-
-    await batchProcess(recordsToProcess, 10, async (record, index) => {
-      const rawText = recordToText(record, schema);
-      if (!rawText.trim()) return;
-
-      const [{ tokens, signature }, parameters] = await Promise.all([
-        tokenizerService.tokenizeAndAnalyze(rawText),
-        Promise.resolve(extractorService.extractParameters(rawText)),
-      ]);
-
-      const embeddings = await embeddingService.generateHybridEmbedding(
-        rawText,
-        signature,
-        parameters.formattedString
-      );
-
-      vectorStoreService.addDocument({
-        id: `${filename}_row_${index + 1}_${Date.now()}`,
-        rawText,
-        originalRecord: record,
-        tokens,
-        signature,
-        parameters,
-        embeddings,
-        sourceFile: filename,
-        schema: schema.type,
-        timestamp: new Date().toISOString(),
-      });
-
-      indexedCount++;
-    });
-
-    // Build and cache dataset summary (used by analytics engine + metadata queries)
-    const summary = analyticsEngine.buildSummary(vectorStoreService.documents);
-    vectorStoreService.setSummary(summary);
-
-    // Persist store and summary
-    await vectorStoreService.save();
-
+    // ── 3. Return Instant Response ─────────────────────────────────────────
     res.json({
-      message: `Indexed ${indexedCount} records from "${filename}".`,
+      message: 'File uploaded successfully. Background processing started.',
+      jobId: job.id,
+      status: 'Uploaded',
+      progress: 0,
       filename,
-      schema: schema.type,
-      detectedColumns: schema.columns,
-      totalLines: rawRecords.length,
-      indexedCount,
-      preview: previewData,
-      datasetSummary: summary ? {
-        totalColumns: summary.totalColumns,
-        columns: summary.columns,
-      } : null,
+      fileSize,
+      latencyMs: latency,
     });
   } catch (error) {
     console.error('[UPLOAD ERROR]', error);
-    res.status(500).json({ error: error.message || 'An error occurred during file upload.' });
+    res.status(500).json({ error: error.message || 'An error occurred during upload.' });
   }
+});
+
+/** GET /api/upload/status/:jobId — Job Progress Tracking Endpoint */
+router.get('/status/:jobId', (req, res) => {
+  const { jobId } = req.params;
+  const job = jobQueueService.getJob(jobId);
+
+  if (!job) {
+    return res.status(404).json({ error: 'Processing job not found.' });
+  }
+
+  const summary = vectorStoreService.getSummary();
+
+  res.json({
+    jobId: job.id,
+    filename: job.filename,
+    status: job.status, // 'Uploaded' | 'Processing' | 'Indexed' | 'Ready' | 'Failed'
+    progress: job.progress,
+    indexedCount: job.indexedCount,
+    totalLines: job.totalLines,
+    error: job.error,
+    datasetSummary: summary ? { totalColumns: summary.totalColumns, columns: summary.columns } : null,
+  });
 });
 
 export default router;

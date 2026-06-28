@@ -2,17 +2,18 @@ import { pipeline } from '@huggingface/transformers';
 import vectorStoreService from './vectorstore.service.js';
 
 /**
- * EmbeddingService — Upgraded
- * ────────────────────────────
- * Changes from original:
- *  1. Uses vectorStoreService's embedding cache to avoid re-computing
- *     the same strings (repeated structure signatures, "none" params, etc.)
- *  2. Batch embedding support for indexing efficiency
+ * LogEmbeddingService — Upgraded
+ * ────────────────────────────────
+ * Upgraded to BAAI/bge-base-en-v1.5 (768 dimensions per vector component).
+ * Total Hybrid Vector Dimension: 768 * 3 = 2304 dimensions.
+ * Includes query instruction prefixing for state-of-the-art retrieval accuracy.
  */
-class EmbeddingService {
+class LogEmbeddingService {
   constructor() {
     this.extractor = null;
     this.loadingPromise = null;
+    this.modelName = 'Xenova/bge-base-en-v1.5';
+    this.QUERY_PREFIX = 'Represent this sentence for searching relevant passages: ';
   }
 
   async init() {
@@ -21,10 +22,20 @@ class EmbeddingService {
 
     this.loadingPromise = (async () => {
       try {
-        this.extractor = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+        console.log(`Loading BGE Embedding Model: ${this.modelName}...`);
+        this.extractor = await pipeline('feature-extraction', this.modelName);
+        console.log(`BGE Model ${this.modelName} loaded successfully.`);
         return this.extractor;
       } catch (error) {
-        console.error('Failed to load Sentence Transformer model:', error);
+        console.error('Failed to load BGE Embedding Model:', error);
+        // Fallback to MiniLM if memory allocation fails on small host
+        if (this.modelName !== 'Xenova/all-MiniLM-L6-v2') {
+          console.warn('Falling back to Xenova/all-MiniLM-L6-v2...');
+          this.modelName = 'Xenova/all-MiniLM-L6-v2';
+          this.QUERY_PREFIX = '';
+          this.loadingPromise = null;
+          return this.init();
+        }
         this.loadingPromise = null;
         throw error;
       }
@@ -33,24 +44,23 @@ class EmbeddingService {
     return this.loadingPromise;
   }
 
-  async getVector(text) {
+  async getVector(text, isQuery = false) {
     await this.init();
 
-    const cleanText = text && text.trim() ? text : 'none';
+    const cleanText = text && text.trim() ? text.trim() : 'none';
+    const inputText = isQuery && this.QUERY_PREFIX ? `${this.QUERY_PREFIX}${cleanText}` : cleanText;
 
-    // ── Check embedding cache first ──────────────────────────────────────
-    const cached = vectorStoreService.getCachedEmbedding(cleanText);
+    // Check cache
+    const cached = vectorStoreService.getCachedEmbedding(inputText);
     if (cached) return cached;
 
-    const result = await this.extractor(cleanText, {
+    const result = await this.extractor(inputText, {
       pooling: 'mean',
       normalize: true,
     });
 
     const vector = Array.from(result.data);
-
-    // ── Store in cache ───────────────────────────────────────────────────
-    vectorStoreService.setCachedEmbedding(cleanText, vector);
+    vectorStoreService.setCachedEmbedding(inputText, vector);
 
     return vector;
   }
@@ -62,11 +72,11 @@ class EmbeddingService {
     return vector.map((val) => val / norm);
   }
 
-  async generateHybridEmbedding(rawText, signature, parameterString) {
+  async generateHybridEmbedding(rawText, signature, parameterString, isQuery = false) {
     const [semanticEmbedding, structureEmbedding, parameterEmbedding] = await Promise.all([
-      this.getVector(rawText),
-      this.getVector(signature),
-      this.getVector(parameterString),
+      this.getVector(rawText, isQuery),
+      this.getVector(signature, false),
+      this.getVector(parameterString, false),
     ]);
 
     const hybridEmbedding = [
@@ -84,18 +94,6 @@ class EmbeddingService {
       hybrid: normalizedHybrid,
     };
   }
-
-  /**
-   * Batch generate embeddings for an array of text strings.
-   * Checks cache for each item first.
-   */
-  async batchGetVectors(texts) {
-    const results = [];
-    for (const text of texts) {
-      results.push(await this.getVector(text));
-    }
-    return results;
-  }
 }
 
-export default new EmbeddingService();
+export default new LogEmbeddingService();

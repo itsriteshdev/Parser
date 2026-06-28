@@ -48,6 +48,14 @@ export const api = {
     return response.json();
   },
 
+  async getSummary() {
+    const response = await fetch(`${API_BASE}/analytics/summary`);
+    if (!response.ok) {
+      throw new Error('Failed to retrieve dataset summary.');
+    }
+    return response.json();
+  },
+
   async clearDatabase() {
     const response = await fetch(`${API_BASE}/analytics/clear`, {
       method: 'POST',
@@ -58,3 +66,4 @@ export const api = {
     return response.json();
   },
 };
+

@@ -8,7 +8,7 @@ export default function Explainability({ queryData }) {
   const [expandedDoc, setExpandedDoc] = useState(null);
   const [showPrompt, setShowPrompt] = useState(false);
 
-  if (!queryData) {
+  if (!queryData || !queryData.queryAnalysis) {
     return (
       <div className="text-center py-8 text-ink-muted text-xs">
         No explainability context. Submit a question to inspect details.

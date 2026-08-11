@@ -64,7 +64,7 @@ export default function QASection({ onQuerySuccess }) {
         modelUsed: response.modelUsed
       };
       setConversation(prev => [...prev, botMsg]);
-      onQuerySuccess(response);
+      if (typeof onQuerySuccess === 'function') onQuerySuccess(response);
     } catch (err) {
       setError(err.message || 'Retrieval Q&A failed.');
       // Append error message to chat
@@ -325,7 +325,7 @@ export default function QASection({ onQuerySuccess }) {
               {msg.role === 'bot' && msg.results && (
                 <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
                   <button 
-                    onClick={() => onQuerySuccess(msg)}
+                    onClick={() => { if (typeof onQuerySuccess === 'function') onQuerySuccess(msg); }}
                     style={{
                       background: 'transparent',
                       border: 'none',

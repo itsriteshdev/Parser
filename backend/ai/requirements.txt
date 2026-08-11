@@ -1,0 +1,11 @@
+torch
+torch-geometric
+networkx
+fastapi
+uvicorn
+scikit-learn
+numpy
+pandas
+pydantic
+python-dotenv
+requests

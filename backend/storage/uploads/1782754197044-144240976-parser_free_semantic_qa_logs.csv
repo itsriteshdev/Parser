@@ -1,0 +1,21 @@
+timestamp,level,component,message
+2026-06-01 10:01:12,INFO,NameNode,System startup completed successfully
+2026-06-01 10:02:45,INFO,DataNode,Block blk_1001 received from NameNode
+2026-06-01 10:03:10,WARN,DataNode,Disk usage exceeded 80 percent
+2026-06-01 10:04:22,ERROR,PacketResponder,Failed to send packet for block blk_1001
+2026-06-01 10:05:01,INFO,PacketResponder,Retrying packet transmission
+2026-06-01 10:06:15,INFO,PacketResponder,Packet transmission successful
+2026-06-01 10:07:42,ERROR,DataNode,Block replication failed for blk_1002
+2026-06-01 10:08:31,WARN,NameNode,Heartbeat delay detected from DataNode-03
+2026-06-01 10:09:55,INFO,NameNode,Replication process started
+2026-06-01 10:10:14,ERROR,PacketResponder,Connection timeout while sending packet
+2026-06-01 10:11:25,INFO,DataNode,New block blk_1003 created
+2026-06-01 10:12:44,WARN,PacketResponder,Network latency detected
+2026-06-01 10:13:55,ERROR,NameNode,Metadata synchronization failed
+2026-06-01 10:14:28,INFO,DataNode,Block blk_1004 stored successfully
+2026-06-01 10:15:49,INFO,PacketResponder,Packet queue cleared
+2026-06-01 10:16:35,WARN,DataNode,High memory consumption detected
+2026-06-01 10:17:52,ERROR,DataNode,Unable to access storage volume
+2026-06-01 10:18:43,INFO,NameNode,Recovery operation initiated
+2026-06-01 10:19:20,INFO,PacketResponder,Packet acknowledgment received
+2026-06-01 10:20:15,ERROR,PacketResponder,Failed to acknowledge packet

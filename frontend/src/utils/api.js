@@ -65,5 +65,55 @@ export const api = {
     }
     return response.json();
   },
+
+  async getAIStatus() {
+    const response = await fetch(`${API_BASE}/ai/model/status`);
+    if (!response.ok) {
+      throw new Error('Failed to retrieve AI model status.');
+    }
+    return response.json();
+  },
+
+  async trainAI(config) {
+    const response = await fetch(`${API_BASE}/ai/train`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(config),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to start AI training.');
+    }
+    return response.json();
+  },
+
+  async evaluateAI(datasetType) {
+    const response = await fetch(`${API_BASE}/ai/evaluate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ datasetType }),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to run AI evaluation.');
+    }
+    return response.json();
+  },
+
+  async predictAI(datasetType) {
+    const response = await fetch(`${API_BASE}/ai/predict-dataset`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ datasetType }),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to run AI predictions.');
+    }
+    return response.json();
+  },
 };
 
